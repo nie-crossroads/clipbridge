@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nie-crossroads/clipbridge/internal/app"
 	"github.com/nie-crossroads/clipbridge/internal/config"
@@ -57,15 +58,15 @@ func createAdmin(store *mysql.Store, username string) error {
 	if !term.IsTerminal(fd) {
 		return errors.New("请在交互式终端中创建管理员")
 	}
-	fmt.Fprint(os.Stderr, "密码（至少 12 字节）：")
+	fmt.Fprint(os.Stderr, "密码（6–24 位）：")
 	password, err := term.ReadPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		return err
 	}
 	defer clear(password)
-	if len(password) < 12 || len(password) > 72 {
-		return errors.New("密码长度须为 12–72 字节")
+	if n := utf8.RuneCount(password); n < 6 || n > 24 {
+		return errors.New("密码长度须为 6–24 位")
 	}
 	fmt.Fprint(os.Stderr, "再次输入密码：")
 	confirm, err := term.ReadPassword(fd)
