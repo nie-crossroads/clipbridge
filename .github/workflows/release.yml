@@ -41,8 +41,6 @@ jobs:
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
       DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
     steps:
-      - uses: actions/checkout@v4
-
       - name: Setup SSH
         uses: webfactory/ssh-agent@v0.9.0
         with:
@@ -55,50 +53,26 @@ jobs:
           mkdir -p ~/.ssh
           ssh-keyscan -p "$PORT" -H "$HOST" >> ~/.ssh/known_hosts
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Build linux binary
-        run: |
-          npm ci --prefix web
-          npm run build --prefix web
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags="-s -w" -o clipbridge ./cmd/server
-
-      - name: Upload and restart
+      - name: Build on server and restart
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
         run: |
           HOST="${DEPLOY_HOST:-124.222.86.239}"
           PORT="${DEPLOY_PORT:-22}"
           USER="${DEPLOY_USER:?请在仓库 Secrets 中设置 DEPLOY_USER}"
           SSH="ssh -p ${PORT} -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=40"
-          $SSH "${USER}@${HOST}" "mkdir -p /www/wwwroot/clipbridge"
-          gzip -c clipbridge > clipbridge.gz
-          scp -P "$PORT" -o BatchMode=yes clipbridge.gz "${USER}@${HOST}:/tmp/clipbridge.gz"
-          $SSH "${USER}@${HOST}" "gunzip -c /tmp/clipbridge.gz > /www/wwwroot/clipbridge/clipbridge.new && mv /www/wwwroot/clipbridge/clipbridge.new /www/wwwroot/clipbridge/clipbridge && chmod 755 /www/wwwroot/clipbridge/clipbridge && chown www:www /www/wwwroot/clipbridge/clipbridge && rm -f /tmp/clipbridge.gz"
-          $SSH "${USER}@${HOST}" "bash -s" <<'EOF'
-          set -e
-          env_file=/www/wwwroot/clipbridge/.env
-          touch "$env_file"
-          grep -q '^CLIPBRIDGE_ADDR=' "$env_file" || echo 'CLIPBRIDGE_ADDR=127.0.0.1:8091' >> "$env_file"
-          grep -q '^CLIPBRIDGE_SECURE_COOKIE=' "$env_file" || echo 'CLIPBRIDGE_SECURE_COOKIE=true' >> "$env_file"
-          chown www:www "$env_file"
-          chmod 600 "$env_file"
-          script=/www/server/go_project/vhost/scripts/clipbridge.sh
-          if [ ! -f "$script" ]; then
-            echo "程序已上传。宝塔里还没有名为 clipbridge 的 Go 项目，添加后才会启动。"
-            exit 0
+          $SSH "${USER}@${HOST}" "bash -s -- '${DEPLOY_SHA}'" <<'EOF'
+          set -euo pipefail
+          sha=$1
+          export PATH="/usr/local/go/bin:/usr/local/node/bin:${PATH}"
+          command -v git >/dev/null || { echo "服务器上没有 git"; exit 1; }
+          src=/www/src/clipbridge
+          mkdir -p /www/src
+          if [ ! -d "$src/.git" ]; then
+            git clone --depth 1 https://github.com/nie-crossroads/clipbridge.git "$src"
           fi
-          if [ -f /var/tmp/gopids/clipbridge.pid ]; then
-            kill "$(cat /var/tmp/gopids/clipbridge.pid)" 2>/dev/null || true
-            sleep 1
-          fi
-          bash "$script"
+          cd "$src"
+          git fetch --depth 1 origin "$sha"
+          git checkout --force FETCH_HEAD
+          bash scripts/server-build.sh
           EOF
