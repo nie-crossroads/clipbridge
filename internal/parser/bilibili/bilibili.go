@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nie-crossroads/clipbridge/internal/domain"
@@ -78,10 +79,22 @@ type detail struct {
 		Name string
 		Face string
 	}
-	Pages []struct {
-		CID  int64
-		Part string
-	}
+	Pages []pageInfo
+}
+
+type pageInfo struct {
+	CID      int64
+	Page     int
+	Part     string
+	Duration float64
+}
+
+type partMedia struct {
+	id       string
+	title    string
+	duration float64
+	sources  []domain.Source
+	err      error
 }
 
 type playback struct {
@@ -179,19 +192,167 @@ func (p *Parser) Parse(ctx context.Context, share *url.URL) (*domain.Media, erro
 	if metadata.BVID == "" || len(metadata.Pages) == 0 {
 		return nil, domain.Upstream
 	}
-	part := 1
-	if raw := share.Query().Get("p"); raw != "" {
-		part, err = strconv.Atoi(raw)
-		if err != nil || part < 1 || part > len(metadata.Pages) {
-			return nil, domain.InvalidInput
+	pages := append([]pageInfo(nil), metadata.Pages...)
+	slices.SortStableFunc(pages, func(a, b pageInfo) int {
+		switch {
+		case a.Page <= 0 && b.Page <= 0:
+			return 0
+		case a.Page <= 0:
+			return 1
+		case b.Page <= 0:
+			return -1
+		case a.Page < b.Page:
+			return -1
+		case a.Page > b.Page:
+			return 1
+		default:
+			return 0
+		}
+	})
+	selected, err := partIndex(pages, share.Query().Get("p"))
+	if err != nil {
+		return nil, err
+	}
+	parts, err := p.loadParts(ctx, metadata.BVID, pages, selected)
+	if err != nil {
+		return nil, err
+	}
+	media := domain.NewMedia("bilibili", metadata.BVID, "video")
+	media.Title, media.Description = metadata.Title, metadata.Desc
+	media.Cover = outbound.Resource(metadata.Pic, "hdslb.com")
+	if metadata.Owner.Mid > 0 {
+		media.Author = &domain.Author{ID: strconv.FormatInt(metadata.Owner.Mid, 10), Name: metadata.Owner.Name, Avatar: outbound.Resource(metadata.Owner.Face, "hdslb.com")}
+	}
+	if len(pages) == 1 && metadata.Duration > 0 {
+		media.DurationSeconds = &metadata.Duration
+	} else if parts[selected].duration > 0 {
+		duration := parts[selected].duration
+		media.DurationSeconds = &duration
+	}
+	if metadata.Pubdate > 0 {
+		stamp := time.Unix(metadata.Pubdate, 0).UTC()
+		media.PublishedAt = &stamp
+	}
+	selectedSource := parts[selected].sources[0]
+	selectedSource.Alternatives = parts[selected].sources[1:]
+	media.Video = &selectedSource
+	if len(parts) > 1 {
+		timedOut, unavailable := false, false
+		for _, part := range parts {
+			item := domain.Video{ItemID: part.id, Title: part.title}
+			if part.duration > 0 {
+				duration := part.duration
+				item.DurationSeconds = &duration
+			}
+			if len(part.sources) > 0 {
+				source := part.sources[0]
+				source.Alternatives = part.sources[1:]
+				item.Video = &source
+			} else if part.err == domain.Timeout {
+				timedOut = true
+			} else {
+				unavailable = true
+			}
+			media.Videos = append(media.Videos, item)
+		}
+		number := pages[selected].Page
+		if number <= 0 {
+			number = selected + 1
+		}
+		media.Extra["part"] = number
+		media.Extra["part_count"] = len(parts)
+		if timedOut {
+			media.Warnings = append(media.Warnings, "部分分 P 在时限内没有取到直链。")
+		}
+		if unavailable {
+			media.Warnings = append(media.Warnings, "部分分 P 没有可播放的直链。")
 		}
 	}
-	page := metadata.Pages[part-1]
-	if page.CID <= 0 {
+	return &media, nil
+}
+
+func partIndex(pages []pageInfo, raw string) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	number, err := strconv.Atoi(raw)
+	if err != nil || number < 1 {
+		return 0, domain.InvalidInput
+	}
+	numbered := false
+	for index, page := range pages {
+		if page.Page > 0 {
+			numbered = true
+			if page.Page == number {
+				return index, nil
+			}
+		}
+	}
+	if !numbered && number <= len(pages) {
+		return number - 1, nil
+	}
+	return 0, domain.InvalidInput
+}
+
+func partTitle(page pageInfo, index int) string {
+	if title := strings.TrimSpace(page.Part); title != "" {
+		return title
+	}
+	return "P" + strconv.Itoa(index+1)
+}
+
+func (p *Parser) loadParts(ctx context.Context, bvid string, pages []pageInfo, selected int) ([]partMedia, error) {
+	parts := make([]partMedia, len(pages))
+	for index, page := range pages {
+		parts[index].title = partTitle(page, index)
+		parts[index].duration = page.Duration
+		if page.CID > 0 {
+			parts[index].id = strconv.FormatInt(page.CID, 10)
+			continue
+		}
+		parts[index].id = strconv.Itoa(index + 1)
+	}
+	sources, err := p.playSources(ctx, bvid, pages[selected].CID)
+	if err != nil {
+		return nil, err
+	}
+	parts[selected].sources = sources
+	if len(pages) == 1 {
+		return parts, nil
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	for index, page := range pages {
+		if index == selected {
+			continue
+		}
+		if page.CID <= 0 {
+			parts[index].err = domain.Upstream
+			continue
+		}
+		wg.Add(1)
+		go func(index int, cid int64) {
+			defer wg.Done()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				parts[index].err = domain.Timeout
+				return
+			}
+			parts[index].sources, parts[index].err = p.playSources(ctx, bvid, cid)
+		}(index, page.CID)
+	}
+	wg.Wait()
+	return parts, nil
+}
+
+func (p *Parser) playSources(ctx context.Context, bvid string, cid int64) ([]domain.Source, error) {
+	if cid <= 0 {
 		return nil, domain.Upstream
 	}
 	data, err := readAPI[playback](ctx, p, "/x/player/playurl", url.Values{
-		"bvid": {metadata.BVID}, "cid": {strconv.FormatInt(page.CID, 10)}, "fnval": {"1"}, "qn": {"64"}, "platform": {"html5"},
+		"bvid": {bvid}, "cid": {strconv.FormatInt(cid, 10)}, "fnval": {"1"}, "qn": {"64"}, "platform": {"html5"},
 	})
 	if err != nil {
 		return nil, err
@@ -217,19 +378,6 @@ func (p *Parser) Parse(ctx context.Context, share *url.URL) (*domain.Media, erro
 	if len(sources) == 0 {
 		return nil, domain.Upstream
 	}
-	media := domain.NewMedia("bilibili", metadata.BVID, "video")
-	media.Title, media.Description = metadata.Title, metadata.Desc
-	media.Cover = outbound.Resource(metadata.Pic, "hdslb.com")
-	if metadata.Owner.Mid > 0 {
-		media.Author = &domain.Author{ID: strconv.FormatInt(metadata.Owner.Mid, 10), Name: metadata.Owner.Name, Avatar: outbound.Resource(metadata.Owner.Face, "hdslb.com")}
-	}
-	if metadata.Duration > 0 && len(metadata.Pages) == 1 {
-		media.DurationSeconds = &metadata.Duration
-	}
-	if metadata.Pubdate > 0 {
-		stamp := time.Unix(metadata.Pubdate, 0).UTC()
-		media.PublishedAt = &stamp
-	}
 	slices.SortStableFunc(sources, func(a, b domain.Source) int {
 		if strings.HasPrefix(a.URL, "https:") == strings.HasPrefix(b.URL, "https:") {
 			return 0
@@ -239,11 +387,5 @@ func (p *Parser) Parse(ctx context.Context, share *url.URL) (*domain.Media, erro
 		}
 		return 1
 	})
-	media.Video = &sources[0]
-	media.Video.Alternatives = sources[1:]
-	if len(metadata.Pages) > 1 {
-		media.Extra["part"] = part
-		media.Extra["part_count"] = len(metadata.Pages)
-	}
-	return &media, nil
+	return sources, nil
 }

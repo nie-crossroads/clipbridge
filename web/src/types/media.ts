@@ -32,7 +32,7 @@ export interface Media {
   duration_seconds: number | null
   published_at: string | null
   video: Source | null
-  videos: { item_id: string; title: string; video: Source | null }[]
+  videos: { item_id: string; title: string; duration_seconds?: number | null; video: Source | null }[]
   images: { url: string }[]
   live_photos: { image: { url: string }; video: Source }[]
   music: Source | null

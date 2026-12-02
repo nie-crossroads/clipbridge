@@ -16,6 +16,7 @@ import { platformNames } from './labels'
             <ElDescriptionsItem label="作品 ID"><span class="mono">{{ result.item_id }}</span></ElDescriptionsItem>
             <ElDescriptionsItem label="类型">{{ result.type }}</ElDescriptionsItem>
             <ElDescriptionsItem label="直链">{{ result.video || result.music || result.images.length || result.live_photos.length ? '已返回资源' : '—' }}</ElDescriptionsItem>
+            <ElDescriptionsItem v-if="result.videos.length > 1" label="分 P">{{ result.videos.length }}</ElDescriptionsItem>
           </ElDescriptions>
           <ElAlert v-for="warning in result.warnings" :key="warning" :title="warning" type="warning" show-icon :closable="false" class="admin-test-notice" />
         </ElCard>

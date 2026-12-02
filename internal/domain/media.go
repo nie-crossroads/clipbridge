@@ -27,9 +27,10 @@ type Image struct {
 }
 
 type Video struct {
-	ItemID string  `json:"item_id"`
-	Title  string  `json:"title"`
-	Video  *Source `json:"video"`
+	ItemID          string   `json:"item_id"`
+	Title           string   `json:"title"`
+	DurationSeconds *float64 `json:"duration_seconds,omitempty"`
+	Video           *Source  `json:"video"`
 }
 
 type LivePhoto struct {

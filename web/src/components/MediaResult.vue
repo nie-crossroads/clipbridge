@@ -7,8 +7,9 @@ import ProIcon from './ProIcon.vue'
 const props = defineProps<{ media: Media; platformName: string }>()
 const video = ref<HTMLVideoElement>()
 const preview = ref<HTMLDialogElement>()
+const partList = ref<HTMLElement>()
 const photo = ref('')
-const part = ref(-1)
+const part = ref(0)
 const variant = ref(0)
 const started = ref(false)
 const feedback = ref('')
@@ -21,7 +22,9 @@ const typeNames = { video: '视频', image: '图集', live: '实况', audio: '�
 const imageExtensions: Record<string, string> = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/avif': '.avif', 'image/gif': '.gif' }
 
 const live = computed(() => props.media.type === 'live' ? props.media.live_photos[0] : undefined)
-const main = computed(() => part.value < 0 ? props.media.video ?? live.value?.video : props.media.videos[part.value]?.video)
+const main = computed(() => props.media.videos.length > 1
+  ? props.media.videos[part.value]?.video ?? props.media.video
+  : props.media.video ?? live.value?.video)
 const sources = computed(() => main.value ? [main.value, ...(main.value.alternatives ?? [])].filter(s => mediaURL(s.url)) : [])
 const source = computed(() => sources.value[variant.value])
 const cover = computed(() => mediaURL(live.value?.image.url ?? props.media.cover))
@@ -34,11 +37,14 @@ const dateFormatter = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month:
 const publishedDate = computed(() => props.media.published_at
   ? dateFormatter.format(new Date(props.media.published_at)).replaceAll('/', '-')
   : '')
-const duration = computed(() => {
-  if (props.media.duration_seconds == null) return ''
-  const total = Math.floor(props.media.duration_seconds)
+function clock(seconds?: number | null) {
+  if (seconds == null || seconds <= 0) return ''
+  const total = Math.floor(seconds)
   return String(Math.floor(total / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0')
-})
+}
+const duration = computed(() => props.media.videos.length > 1
+  ? clock(props.media.videos[part.value]?.duration_seconds)
+  : clock(props.media.duration_seconds))
 const description = computed(() => {
   const value = props.media.description?.replace(/一键三连[，,]\s*推荐给更多朋友[！!]?/g, '').trim()
   return value === '-' ? '' : value
@@ -51,7 +57,34 @@ const summary = computed(() => {
 })
 const firstResource = computed(() => mediaURL(source.value?.url ?? pictures.value[0]?.url) || audio.value || cover.value)
 
-watch(() => props.media, () => { part.value = -1; variant.value = 0; started.value = false; feedback.value = ''; unavailableImages.value.clear(); avatarFailed.value = false })
+function selectedPart(media: Media) {
+  if (media.videos.length <= 1) return 0
+  const current = media.video?.url
+  const index = media.videos.findIndex(item => item.video?.url && item.video.url === current)
+  return index >= 0 ? index : 0
+}
+function revealSelectedPart() {
+  partList.value?.querySelector<HTMLElement>('[aria-pressed="true"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+}
+function choosePart(index: number) {
+  if (!props.media.videos[index]?.video?.url) {
+    feedback.value = '这一集没有可播放的直链。'
+    return
+  }
+  part.value = index
+  selectPart()
+  void nextTick(revealSelectedPart)
+}
+watch(() => props.media, async media => {
+  part.value = selectedPart(media)
+  variant.value = 0
+  started.value = false
+  feedback.value = ''
+  unavailableImages.value.clear()
+  avatarFailed.value = false
+  await nextTick()
+  revealSelectedPart()
+}, { immediate: true })
 onUnmounted(() => clearTimeout(copyTimer))
 async function play() {
   started.value = true
@@ -112,6 +145,7 @@ function openPhoto(url: string) { photo.value = url; preview.value?.showModal() 
 </script>
 
 <template>
+  <div class="result-stack">
   <article class="result-card" :class="{ 'video-result': media.type === 'video' }">
     <div v-if="media.type === 'image'" class="result-preview media-grid" aria-label="图片预览">
       <div v-for="(image, index) in pictures" :key="image.url" class="media-tile">
@@ -160,6 +194,10 @@ function openPhoto(url: string) { photo.value = url; preview.value?.showModal() 
               <dt><span class="details-icon"><ProIcon name="calendar" :size="17" /></span>发布时间</dt>
               <dd><time :datetime="media.published_at ?? undefined">{{ publishedDate }}</time></dd>
             </div>
+            <div v-if="media.videos.length > 1 && duration" class="details-item">
+              <dt><span class="details-icon"><ProIcon name="play" :size="17" /></span>当前分 P 时长</dt>
+              <dd>{{ duration }}</dd>
+            </div>
           </dl>
         </template>
         <template v-else>
@@ -174,12 +212,6 @@ function openPhoto(url: string) { photo.value = url; preview.value?.showModal() 
           </div>
         </template>
       </div>
-      <label v-if="media.videos.length > 1" class="field">分 P
-        <select v-model.number="part" class="control" @change="selectPart">
-          <option :value="-1">当前分 P</option>
-          <option v-for="(item, index) in media.videos" :key="item.item_id" :value="index">{{ item.title || '分 P ' + (index + 1) }}</option>
-        </select>
-      </label>
       <p v-if="feedback" class="feedback" role="status">{{ feedback }}</p>
       <p v-for="warning in media.warnings" :key="warning" class="notice warning">{{ warning }}</p>
     </div>
@@ -203,4 +235,22 @@ function openPhoto(url: string) { photo.value = url; preview.value?.showModal() 
       <img v-if="photo" :src="photo" alt="放大的作品图片">
     </dialog>
   </article>
+  <section v-if="media.videos.length > 1" class="part-board" aria-labelledby="part-heading">
+    <h3 id="part-heading" class="part-board-head"><ProIcon name="list" :size="18" />分集（{{ media.videos.length }}）</h3>
+    <div ref="partList" class="part-scroller" tabindex="0" aria-label="左右滑动选择分集">
+      <button v-for="(item, index) in media.videos" :key="item.item_id + '-' + index" type="button" class="part-card"
+        :aria-pressed="part === index" :aria-disabled="item.video?.url ? undefined : true" @click="choosePart(index)">
+        <span class="part-thumb" aria-hidden="true">
+          <ProIcon name="film" :size="28" />
+          <span class="part-index">P{{ index + 1 }}</span>
+        </span>
+        <span class="part-copy">
+          <strong>{{ item.title || '未命名' }}</strong>
+          <span v-if="clock(item.duration_seconds)" class="part-length"><ProIcon name="clock" :size="13" />{{ clock(item.duration_seconds) }}</span>
+          <span v-else-if="!item.video?.url" class="part-length">无直链</span>
+        </span>
+      </button>
+    </div>
+  </section>
+  </div>
 </template>
